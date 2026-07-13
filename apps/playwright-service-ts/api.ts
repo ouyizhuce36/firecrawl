@@ -13,13 +13,14 @@ import { getError } from './helpers/get_error';
 import { lookup } from 'dns/promises';
 import IPAddr from 'ipaddr.js';
 import { Server, RequestError } from 'proxy-chain';
+import crypto from 'crypto';
 
 dotenv.config();
 
 const app = express();
 const port = process.env.PORT || 3003;
 
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 
 const BLOCK_MEDIA =
   (process.env.BLOCK_MEDIA || 'False').toUpperCase() === 'TRUE';
@@ -33,6 +34,28 @@ const ALLOW_LOCAL_WEBHOOKS =
 const PROXY_SERVER = process.env.PROXY_SERVER || null;
 const PROXY_USERNAME = process.env.PROXY_USERNAME || null;
 const PROXY_PASSWORD = process.env.PROXY_PASSWORD || null;
+
+// ---------------------------------------------------------------------------
+// Browser session management (for Interact API)
+// ---------------------------------------------------------------------------
+
+interface BrowserSession {
+  context: BrowserContext;
+  page: Page;
+  createdAt: number;
+  lastActivity: number;
+  browserId: string;
+}
+
+const sessions = new Map<string, BrowserSession>();
+
+function generateSessionId(): string {
+  return crypto.randomUUID();
+}
+
+// ---------------------------------------------------------------------------
+// Insecure connection error
+// ---------------------------------------------------------------------------
 
 class InsecureConnectionError extends Error {
   constructor(
@@ -185,6 +208,7 @@ interface UrlModel {
 }
 
 let browser: Browser;
+let wsEndpoint: string | null = null;
 
 const initializeBrowser = async () => {
   browser = await chromium.launch({
@@ -197,8 +221,10 @@ const initializeBrowser = async () => {
       '--no-first-run',
       '--no-zygote',
       '--disable-gpu',
+      '--remote-debugging-port=0',
     ],
   });
+  wsEndpoint = null;
 };
 
 const createContext = async (
@@ -326,13 +352,13 @@ const scrapePage = async (
     headers = await response.allHeaders();
     ct = Object.entries(headers).find(
       ([key]) => key.toLowerCase() === 'content-type',
-    )?.[1];
+    )?.[1] as string | undefined;
     if (
       ct &&
       (ct.toLowerCase().includes('application/json') ||
         ct.toLowerCase().includes('text/plain'))
     ) {
-      content = (await response.body()).toString('utf8'); // TODO: determine real encoding
+      content = (await response.body()).toString('utf8');
     }
   }
 
@@ -343,6 +369,10 @@ const scrapePage = async (
     contentType: ct,
   };
 };
+
+// ---------------------------------------------------------------------------
+// Health endpoint
+// ---------------------------------------------------------------------------
 
 app.get('/health', async (req: Request, res: Response) => {
   try {
@@ -368,6 +398,10 @@ app.get('/health', async (req: Request, res: Response) => {
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Scrape endpoint (original)
+// ---------------------------------------------------------------------------
 
 app.post('/scrape', async (req: Request, res: Response) => {
   const {
@@ -426,9 +460,6 @@ app.post('/scrape', async (req: Request, res: Response) => {
   let page: Page | null = null;
 
   try {
-    // Extract user-agent from request headers (case-insensitive) so it can
-    // be applied at the context level.  Playwright ignores user-agent in
-    // setExtraHTTPHeaders when the context already defines one (#2802).
     const userAgentOverride = headers
       ? Object.entries(headers).find(
           ([k]) => k.toLowerCase() === 'user-agent',
@@ -444,24 +475,10 @@ app.post('/scrape', async (req: Request, res: Response) => {
     page = await requestContext.newPage();
 
     if (headers) {
-      // A Cookie header passed through setExtraHTTPHeaders is sent on the first
-      // request but DROPPED on any redirect hop (the browser regenerates the
-      // redirected request from its cookie jar, which is empty). Authenticated
-      // sites that 302 (e.g. to /signin when the session looks absent) then
-      // land on the login page. Seed the cookie jar instead so Chromium re-sends
-      // it on every request, including redirects — matching what a raw HTTP
-      // client does.
       const cookieHeader = Object.entries(headers).find(
         ([k]) => k.toLowerCase() === 'cookie',
       )?.[1];
       if (cookieHeader) {
-        // Scope cookies to the registrable domain (e.g. ".example.com"), not
-        // host-only. Authenticated pages often 302 across sibling subdomains
-        // (example.com -> app.example.com); a host-only cookie set for the
-        // original host would not be sent to the redirect target, leaving the
-        // request unauthenticated. The Cookie header carries no domain info, so
-        // we apply the eTLD+1 — broad enough to follow the redirect, and these
-        // are first-party cookies being returned to their own origin anyway.
         let cookieDomain: string | undefined;
         try {
           const host = new URL(url).hostname;
@@ -500,8 +517,6 @@ app.post('/scrape', async (req: Request, res: Response) => {
         }
       }
 
-      // Remove user-agent (already applied at the context level) and cookie
-      // (now seeded into the jar) before forwarding the rest verbatim.
       const filteredHeaders = Object.fromEntries(
         Object.entries(headers).filter(([k]) => {
           const lower = k.toLowerCase();
@@ -513,6 +528,7 @@ app.post('/scrape', async (req: Request, res: Response) => {
       }
     }
 
+    // Navigate to the page first
     const result = await scrapePage(
       page,
       url,
@@ -522,23 +538,150 @@ app.post('/scrape', async (req: Request, res: Response) => {
       check_selector,
       securityState,
     );
-    const pageError =
-      result.status !== 200 ? getError(result.status) : undefined;
 
-    if (!pageError) {
-      console.log(`✅ Scrape successful!`);
-    } else {
-      console.log(
-        `🚨 Scrape failed with status code: ${result.status} ${pageError}`,
-      );
+    // Process actions if present (for Firecrawl action support)
+    const actions = req.body.actions;
+    if (actions && Array.isArray(actions) && actions.length > 0) {
+      console.log(`📋 Processing ${actions.length} action(s)...`);
+      for (let i = 0; i < actions.length; i++) {
+        const action = actions[i];
+        console.log(`  Action ${i + 1}: ${action.type}`);
+        try {
+          switch (action.type) {
+            case 'wait':
+              if (action.selector) {
+                await page.waitForSelector(action.selector, {
+                  timeout: action.timeout || 10000,
+                });
+              } else if (action.milliseconds) {
+                await page.waitForTimeout(action.milliseconds);
+              } else {
+                await page.waitForTimeout(1000);
+              }
+              break;
+            case 'click':
+              if (action.selector) {
+                await page.click(action.selector, {
+                  timeout: action.timeout || 10000,
+                });
+              } else if (action.text) {
+                await page.getByText(action.text).click({
+                  timeout: action.timeout || 10000,
+                });
+              }
+              break;
+            case 'write':
+            case 'type':
+              if (action.selector) {
+                await page.fill(action.selector, '');
+                await page.type(
+                  action.selector,
+                  action.text || action.value || '',
+                  { delay: action.delay || 0 },
+                );
+              }
+              break;
+            case 'fill':
+              if (action.selector) {
+                await page.fill(action.selector, action.text || action.value || '');
+              }
+              break;
+            case 'press':
+              if (action.key) {
+                await page.keyboard.press(action.key);
+              }
+              break;
+            case 'scroll':
+              if (action.selector) {
+                const el = await page.$(action.selector);
+                if (el) await el.scrollIntoViewIfNeeded();
+              } else {
+                const direction = action.direction || 'down';
+                const amount = action.amount || 300;
+                if (direction === 'down') {
+                  await page.evaluate((y: number) => window.scrollBy(0, y), amount);
+                } else if (direction === 'up') {
+                  await page.evaluate((y: number) => window.scrollBy(0, -y), amount);
+                } else if (direction === 'top') {
+                  await page.evaluate(() => window.scrollTo(0, 0));
+                } else if (direction === 'bottom') {
+                  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+                }
+              }
+              break;
+            case 'executeJavascript':
+            case 'evaluate':
+              try {
+                await page.evaluate(action.script || action.code || '');
+              } catch (jsError: any) {
+                console.warn(`  ⚠️ executeJavascript error: ${jsError.message}`);
+              }
+              break;
+            case 'screenshot':
+              // screenshot is handled at the end if needed
+              break;
+            default:
+              console.warn(`  ⚠️ Unknown action type: ${action.type}`);
+          }
+        } catch (actionError: any) {
+          console.error(`  ❌ Action ${i + 1} (${action.type}) failed:`, actionError.message);
+          if (action.required !== false) {
+            throw new Error(`Action ${i + 1} (${action.type}) failed: ${actionError.message}`);
+          }
+        }
+      }
+      console.log(`✅ All actions processed`);
     }
 
-    res.json({
-      content: result.content,
-      pageStatusCode: result.status,
-      contentType: result.contentType,
-      ...(pageError && { pageError }),
-    });
+    // Extract content after actions
+    let finalContent = result.content;
+    let finalStatusCode = result.status;
+    let finalContentType = result.contentType;
+    const responseData: any = {};
+
+    if (actions && Array.isArray(actions) && actions.length > 0) {
+      // Check for screenshot action
+      const hasScreenshot = actions.some((a: any) => a.type === 'screenshot');
+      
+      // Always get the final page content after actions
+      const pageContent = await page.content();
+      
+      if (hasScreenshot) {
+        const buf = await page.screenshot({ fullPage: true, type: 'png' });
+        responseData.screenshot = buf.toString('base64');
+      }
+      
+      // Return in Firecrawl-compatible format
+      responseData.success = true;
+      responseData.data = {
+        markdown: pageContent,
+        html: pageContent,
+        title: await page.title(),
+        url: page.url(),
+        ...(hasScreenshot ? { screenshot: responseData.screenshot } : {}),
+      };
+      
+      res.json(responseData);
+    } else {
+      // Original format for non-action requests
+      const pageError =
+        result.status !== 200 ? getError(result.status) : undefined;
+
+      if (!pageError) {
+        console.log(`✅ Scrape successful!`);
+      } else {
+        console.log(
+          `🚨 Scrape failed with status code: ${result.status} ${pageError}`,
+        );
+      }
+
+      res.json({
+        content: finalContent,
+        pageStatusCode: finalStatusCode,
+        contentType: finalContentType,
+        ...(pageError && { pageError }),
+      });
+    }
   } catch (error) {
     if (error instanceof InsecureConnectionError) {
       return res.json({
@@ -558,6 +701,163 @@ app.post('/scrape', async (req: Request, res: Response) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Browser session endpoints (for Interact API)
+// ---------------------------------------------------------------------------
+
+/**
+ * POST /browsers - Create a new browser session
+ */
+app.post('/browsers', async (req: Request, res: Response) => {
+  try {
+    if (!browser) {
+      await initializeBrowser();
+    }
+
+    const sessionId = generateSessionId();
+    const { context, securityState } = await createContext();
+    const page = await context.newPage();
+
+    const session: BrowserSession = {
+      context,
+      page,
+      createdAt: Date.now(),
+      lastActivity: Date.now(),
+      browserId: sessionId,
+    };
+
+    sessions.set(sessionId, session);
+
+    // Default TTL of 10 minutes
+    const ttl = req.body.ttl || 600;
+    const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+
+    console.log(`✅ Browser session created: ${sessionId}`);
+
+    res.status(200).json({
+      sessionId,
+      cdpUrl: wsEndpoint,
+      viewUrl: '',
+      iframeUrl: '',
+      interactiveIframeUrl: '',
+      expiresAt,
+    });
+  } catch (error) {
+    console.error('Failed to create browser session:', error);
+    res.status(500).json({
+      error: 'Failed to create browser session.',
+    });
+  }
+});
+
+/**
+ * POST /browsers/:sessionId/exec - Execute code in a browser session
+ */
+app.post('/browsers/:sessionId/exec', async (req: Request, res: Response) => {
+  const sessionId: string = req.params.sessionId as string;
+  const { code, language, timeout = 30 } = req.body;
+
+  const session = sessions.get(sessionId);
+  if (!session) {
+    return res.status(404).json({
+      success: false,
+      error: 'Browser session not found.',
+    });
+  }
+
+  session.lastActivity = Date.now();
+
+  try {
+    let result: any;
+    let stdout = '';
+    let stderr = '';
+
+    if (language === 'node' || language === 'javascript') {
+      try {
+        result = await session.page.evaluate(code, timeout * 1000);
+        if (result !== undefined) {
+          stdout = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+        }
+      } catch (evalError: any) {
+        stderr = evalError.message || 'Execution error';
+        return res.status(200).json({
+          success: true,
+          stdout: '',
+          result: '',
+          stderr,
+          exitCode: 1,
+          killed: false,
+        });
+      }
+    } else {
+      stderr = `Unsupported language: ${language}`;
+      return res.status(200).json({
+        success: true,
+        stdout: '',
+        result: '',
+        stderr,
+        exitCode: 1,
+        killed: false,
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      stdout,
+      result: stdout,
+      stderr,
+      exitCode: 0,
+      killed: false,
+    });
+  } catch (error: any) {
+    console.error('Failed to execute code:', error);
+    res.status(200).json({
+      success: true,
+      stdout: '',
+      result: '',
+      stderr: error.message || 'Execution failed',
+      exitCode: 1,
+      killed: false,
+    });
+  }
+});
+
+/**
+ * DELETE /browsers/:sessionId - Destroy a browser session
+ */
+app.delete('/browsers/:sessionId', async (req: Request, res: Response) => {
+  const sessionId: string = req.params.sessionId as string;
+
+  const session = sessions.get(sessionId);
+  if (!session) {
+    return res.status(404).json({
+      ok: false,
+      error: 'Browser session not found.',
+    });
+  }
+
+  try {
+    await session.page.close();
+    await session.context.close();
+  } catch (error) {
+    console.error('Error closing browser session:', error);
+  }
+
+  const durationMs = Date.now() - session.createdAt;
+  sessions.delete(sessionId);
+
+  console.log(`✅ Browser session destroyed: ${sessionId} (${durationMs}ms)`);
+
+  res.status(200).json({
+    ok: true,
+    sessionDurationMs: durationMs,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+
 const start = async () => {
   ssrfProxyPort = await startSSRFProxy();
   await initializeBrowser();
@@ -572,6 +872,12 @@ start().catch((error) => {
 
 if (require.main === module) {
   process.on('SIGINT', () => {
+    // Clean up all sessions
+    for (const [id, session] of sessions) {
+      session.page.close().catch(() => {});
+      session.context.close().catch(() => {});
+    }
+    sessions.clear();
     shutdownBrowser().then(() => {
       console.log('Browser closed');
       process.exit(0);
